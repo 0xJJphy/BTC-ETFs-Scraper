@@ -24,6 +24,9 @@ except ImportError:
     )
 
 CHINAAMC_HK_TICKER = "9042.HK"
+HK_TZ = "Asia/Hong_Kong"
+# HKEX closes at 16:00 HKT; the margin covers the closing auction and Yahoo's delay
+HK_SESSION_DONE = (16, 30)
 
 # JavaScript to extract data points directly from ECharts instance
 JS_GET_ALL_POINTS_CHINAAMC = r"""
@@ -212,6 +215,17 @@ def _chinaamc_sweep_with_js_mousemove(driver, step_px=6):
         print(f"[ChinaAMC JS mousemove] Error: {e}")
         return []
 
+def _hk_last_closed_session_date(now=None) -> str:
+    """
+    Latest date (YYYYMMDD) whose HKEX session has ended: today from HK_SESSION_DONE
+    on, otherwise yesterday. Days without a session simply have no Yahoo bar.
+    """
+    now = now if now is not None else pd.Timestamp.now(tz=HK_TZ)
+    day = now.normalize()
+    if (now.hour, now.minute) < HK_SESSION_DONE:
+        day -= pd.Timedelta(days=1)
+    return day.strftime("%Y%m%d")
+
 def _chinaamc_add_market_price(df: pd.DataFrame, ticker: str = CHINAAMC_HK_TICKER) -> pd.DataFrame:
     """Adds historical market prices from Yahoo Finance to the NAV data."""
     if df.empty or "date" not in df.columns:
@@ -234,22 +248,19 @@ def _chinaamc_add_market_price(df: pd.DataFrame, ticker: str = CHINAAMC_HK_TICKE
         if not hist.empty:
             date_col = "Date" if "Date" in hist.columns else hist.columns[0]
             hist["date"] = pd.to_datetime(hist[date_col]).dt.strftime("%Y%m%d")
+            # Only closed sessions: the bar of a session still in progress holds a
+            # mid-session price, not the close
+            hist = hist[hist["date"] <= _hk_last_closed_session_date()]
             price_map = dict(zip(hist["date"], hist["Close"]))
             df["market price"] = df["date"].map(price_map).astype("float")
     except Exception as e:
         print(f"[ChinaAMC yfinance] Warning: {e}")
 
-    # Try to add intraday price for today if missing
-    try:
-        today_hk = pd.Timestamp.now(tz="Asia/Hong_Kong").strftime("%Y%m%d")
-        intraday = yf.Ticker(ticker).history(period="1d", interval="1m", auto_adjust=False)
-        if not intraday.empty:
-            last_px = float(intraday["Close"].dropna().iloc[-1])
-            if (df["date"] == today_hk).any():
-                df.loc[df["date"] == today_hk, "market price"] = last_px
-            else:
-                df = pd.concat([df, pd.DataFrame([{"date": today_hk, "market price": last_px}])], ignore_index=True)
-    except: pass
+    # No intraday price for "today": the daily run is at 06:00 UTC (14:00 HKT), with
+    # the market open, so it was a mid-session price; and on weekends and holidays
+    # it was the last session's price written under a date the market was closed.
+    if "market price" not in df.columns:
+        df["market price"] = pd.Series(index=df.index, dtype="float")
 
     return df
 

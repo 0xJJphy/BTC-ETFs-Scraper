@@ -262,9 +262,9 @@ def process_single_etf_wisdomtree(driver, etf, site_url):
     except Exception as e:
         msg = f"Error: {e}"
         print(f"[WISDOMTREE ERROR] {msg}")
-        # Diagnostic: Screen on error
+        # Diagnostic: Screen on error (one file, overwritten, so they don't pile up)
         try:
-            shot_err = os.path.join(OUTPUT_BASE_DIR, f"debug_wisdomtree_error_{int(time.time())}.png")
+            shot_err = os.path.join(OUTPUT_BASE_DIR, "debug_wisdomtree_error.png")
             dedicated_driver.save_screenshot(shot_err)
             print(f"[WISDOMTREE] Error screenshot saved: {shot_err}")
         except: pass

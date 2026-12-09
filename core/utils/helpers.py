@@ -409,10 +409,10 @@ def _setup_standard_driver(headless: bool, user_agent: str = None):
 # ======================== CLICK HELPERS ========================
 
 def _try_click_any(driver, selectors, wait_sec=8):
-    """Attempts to click any of the provided selectors (CSS or XPATH)."""
+    """Attempts to click any of the provided selectors (XPath if it starts with '/' or '(', else CSS)."""
     for sel in selectors:
         try:
-            by = By.CSS_SELECTOR if sel.startswith("#") else By.XPATH
+            by = By.XPATH if sel.startswith(("/", "(")) else By.CSS_SELECTOR
             btn = WebDriverWait(driver, wait_sec).until(
                 EC.element_to_be_clickable((by, sel))
             )
