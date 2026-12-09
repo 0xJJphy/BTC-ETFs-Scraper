@@ -611,24 +611,29 @@ def save_dataframe(df, base_name, sheet_name="Historical"):
     Behavior:
     - Always saves to database if DATABASE_URL is configured
     - Saves to CSV/JSON files only if ETF_SAVE_FILES=1 (set via --save-files flag)
+    - If the database save fails, still writes the files, then re-raises the
+      error so the calling scraper reports the ETF as failed instead of OK
     """
     # Check if file saving is enabled (controlled by --save-files flag in main.py)
     save_files = os.environ.get("ETF_SAVE_FILES", "1") == "1"
-    
+
     # Try to save to database first
+    db_error = None
     try:
         from core.db_adapter import is_db_enabled, save_etf_dataframe
         if is_db_enabled():
             count = save_etf_dataframe(df, base_name)
-            if count > 0:
-                print(f"[DB] [OK] Saved {count} rows for {base_name}")
+            print(f"[DB] [OK] Saved {count} rows for {base_name}")
     except ImportError:
         pass  # db_adapter not available, continue with file saving
     except Exception as e:
-        print(f"[DB] ⚠️  Failed to save to database: {e}")
-    
+        db_error = e
+        print(f"[DB] [ERROR] Failed to save {base_name} to database: {e}")
+
     # If file saving is disabled, return early
     if not save_files:
+        if db_error is not None:
+            raise db_error
         return None
     
     # Save to files (CSV/XLSX and JSON)
@@ -662,6 +667,8 @@ def save_dataframe(df, base_name, sheet_name="Historical"):
         print(f"[SAVE] SUCCESS JSON saved: {json_path}")
     except Exception as e:
         print(f"[SAVE] ERROR JSON failed: {e}")
-    
+
+    if db_error is not None:
+        raise db_error
     return csv_path
 

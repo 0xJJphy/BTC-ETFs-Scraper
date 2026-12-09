@@ -456,13 +456,15 @@ def process_cmc_flows(driver, base_name="cmc_bitcoin_etf_flows_btc"):
             from core.db_adapter import is_db_enabled, save_cmc_flows
             if is_db_enabled():
                 count = save_cmc_flows(df)
-                if count > 0:
-                    print(f"[CMC] ✅ Saved {count} flow records to database")
+                print(f"[CMC] ✅ Saved {count} flow records to database")
         except ImportError:
             pass  # db_adapter not available
         except Exception as e:
-            print(f"[CMC] ⚠️  Failed to save flows to database: {e}")
-        
+            # The CSV above is still written, so the data builder can run
+            msg = f"CMC flows scraped but not saved to database: {e}"
+            print(f"[CMC ERROR] {msg}")
+            return False, msg
+
         return True, None
     except Exception as e:
         msg = f"CMC error: {e}"

@@ -14,6 +14,7 @@ from core.utils.helpers import (
     SAVE_FORMAT, TIMEOUT, OUTPUT_BASE_DIR,
     get_random_user_agent, simulate_human_activity, random_sleep
 )
+from core.db import DatabaseSaveError
 
 def accept_cookies_grayscale(driver):
     """Handle cookie consent banner on the Grayscale website."""
@@ -177,6 +178,10 @@ def process_single_etf_grayscale(passed_driver, etf, site_url):
                 print(f"[SUCCESS] [OK] Grayscale processed ({name}) via direct link")
                 _safe_remove(tmp_source)
                 return True, None
+            except DatabaseSaveError as e:
+                # The download worked; fetching it again through the browser would not help
+                _safe_remove(tmp_source)
+                return False, str(e)
             except Exception as e:
                 print(f"[WARNING] Direct S3 parsing failed: {e}. Falling back to browser…")
                 _safe_remove(tmp_source)

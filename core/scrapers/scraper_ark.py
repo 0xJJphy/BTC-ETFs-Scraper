@@ -169,6 +169,7 @@ def process_single_etf_ark(driver, etf, site_url):
                     .str.replace("$","", regex=False)
                     .str.replace(",","", regex=False)
                     .str.strip())
+        df[c] = pd.to_numeric(df[c], errors="coerce")  # "None"/"nan" -> NaN, not text
     df = df[["date","nav","market price"]]
 
     try:

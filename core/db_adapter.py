@@ -17,7 +17,8 @@ import pandas as pd
 from core.db import (
     init_pool, close_pool, test_connection,
     df_to_daily_data, bulk_upsert_flows, bulk_upsert_btc_prices,
-    start_scrape_log, finish_scrape_log, get_stats
+    start_scrape_log, finish_scrape_log, get_stats,
+    DatabaseSaveError, _safe_float
 )
 
 logger = logging.getLogger(__name__)
@@ -168,27 +169,35 @@ def save_etf_dataframe(df: pd.DataFrame, base_name: str) -> int:
         base_name: Base filename (e.g., 'gbtc_dailynav')
     
     Returns:
-        Number of rows saved
+        Number of rows saved (0 when the database is disabled or df is empty)
+
+    Raises:
+        DatabaseSaveError: the database is enabled but the rows were not saved,
+        so the calling scraper reports the ETF as failed instead of OK.
     """
     if not _db_enabled:
         return 0
-    
+
     if df.empty:
         return 0
-    
+
     # Get ticker from filename
     ticker = FILENAME_TO_TICKER.get(base_name)
     if not ticker:
-        logger.warning(f"[DB] Unknown ETF filename: {base_name}")
-        return 0
-    
+        raise DatabaseSaveError(f"Unknown ETF filename: {base_name}")
+
     try:
         count = df_to_daily_data(df, ticker)
-        logger.info(f"[DB] Saved {count} rows for {ticker}")
-        return count
     except Exception as e:
-        logger.error(f"[DB] Error saving {ticker}: {e}")
-        return 0
+        raise DatabaseSaveError(f"Error saving {ticker}: {e}") from e
+
+    if count == 0:
+        raise DatabaseSaveError(
+            f"0 rows saved for {ticker}: none of its {len(df)} rows had a valid date and value"
+        )
+
+    logger.info(f"[DB] Saved {count} rows for {ticker}")
+    return count
 
 
 def save_cmc_flows(df: pd.DataFrame) -> int:
@@ -200,42 +209,51 @@ def save_cmc_flows(df: pd.DataFrame) -> int:
     
     Returns:
         Number of rows saved
+
+    Raises:
+        DatabaseSaveError: the database is enabled but the flows were not saved.
     """
     if not _db_enabled:
         return 0
-    
+
     if df.empty:
         return 0
-    
+
     try:
         # Convertir de formato ancho a largo
         # El df tiene columnas: date, GBTC, IBIT, BTCO, etc.
         records = []
-        
+
         for _, row in df.iterrows():
             try:
-                date = pd.to_datetime(row.get('date')).date()
+                ts = pd.to_datetime(row.get('date'))
             except Exception:
                 continue
-            
+            if pd.isna(ts):
+                continue
+            date = ts.date()
+
             for col, ticker in CMC_COLUMN_TO_TICKER.items():
-                if col in row and pd.notna(row[col]):
+                if col not in row:
+                    continue
+                # A flow of 0 BTC is data and is stored as 0; only a missing value is NULL
+                flow = _safe_float(row[col])
+                if flow is not None:
                     records.append({
                         'ticker': ticker,
                         'date': date,
-                        'flow_btc': float(row[col]) if row[col] else None
+                        'flow_btc': flow
                     })
-        
+
         if records:
             count = bulk_upsert_flows(records)
             logger.info(f"[DB] Saved {count} flow records")
             return count
-        
+
         return 0
-        
+
     except Exception as e:
-        logger.error(f"[DB] Error saving flows: {e}")
-        return 0
+        raise DatabaseSaveError(f"Error saving flows: {e}") from e
 
 
 def save_btc_prices(prices: List[tuple]) -> int:

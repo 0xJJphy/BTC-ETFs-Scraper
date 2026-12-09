@@ -164,6 +164,48 @@ def _safe_bigint(value) -> Optional[int]:
         return None
 
 
+# Text that scrapers leave in place of a missing number
+_NULL_STRINGS = {"", "nan", "none", "null", "nat", "n/a", "na", "-", "--", "—"}
+
+
+def _safe_float(value) -> Optional[float]:
+    """
+    Convert a value to a finite float for a NUMERIC column, or None (SQL NULL).
+
+    Missing values must reach PostgreSQL as NULL, never as they come out of pandas:
+    psycopg2 sends float('nan') as 'NaN'::float, which PostgreSQL stores as NaN;
+    NaN is not NULL, so it gets past the COALESCE of the upserts and overwrites
+    good values. pd.NA cannot be adapted at all, and text such as 'None' is
+    rejected by PostgreSQL; either one fails the whole batch.
+    """
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        s = value.strip().replace("$", "").replace(",", "")
+        if s.lower() in _NULL_STRINGS:
+            return None
+        value = s
+
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.debug(f"[DB] Could not convert {value!r} to float")
+        return None
+
+    return f if np.isfinite(f) else None
+
+
+class DatabaseSaveError(Exception):
+    """Scraped data could not be written to the database."""
+
+
 def execute_query(query: str, params: tuple = None, fetch: bool = False) -> Optional[List[Dict]]:
     """Execute a query and optionally fetch results."""
     with get_connection() as conn:
@@ -253,10 +295,10 @@ def bulk_upsert_daily_data(data: List[Dict]) -> int:
         rows.append((
             etf_id,
             row.get('date'),
-            row.get('nav'),
-            row.get('market_price'),
+            _safe_float(row.get('nav')),
+            _safe_float(row.get('market_price')),
             _safe_bigint(row.get('shares_outstanding')),  # Validate BIGINT range
-            row.get('holdings_btc'),
+            _safe_float(row.get('holdings_btc')),
             _safe_bigint(row.get('volume'))  # Validate BIGINT range
         ))
     
@@ -641,8 +683,8 @@ def bulk_upsert_flows(data: List[Dict]) -> int:
         rows.append((
             etf_id,
             row.get('date'),
-            row.get('flow_btc'),
-            row.get('flow_usd')
+            _safe_float(row.get('flow_btc')),
+            _safe_float(row.get('flow_usd'))
         ))
     
     if not rows:
@@ -811,17 +853,19 @@ def finish_scrape_log(
 def df_to_daily_data(df: pd.DataFrame, ticker: str) -> int:
     """
     Import a DataFrame to daily data.
-    Expected columns: date, nav, market_price (or 'market price'), 
+    Expected columns: date, nav, market_price (or 'market price'),
                      shares_outstanding (optional), holdings_btc (optional)
+
+    Missing values are written as NULL, so they never replace stored data.
+    Raises ValueError if the ticker is not in the etfs table.
     """
     if df.empty:
         return 0
-    
+
     etf_id = get_etf_id(ticker)
     if not etf_id:
-        logger.warning(f"[DB] ETF not found: {ticker}")
-        return 0
-    
+        raise ValueError(f"ETF not found in database: {ticker}")
+
     # Normalizar nombres de columnas
     df = df.copy()
     df.columns = [c.lower().replace(' ', '_') for c in df.columns]
@@ -833,25 +877,31 @@ def df_to_daily_data(df: pd.DataFrame, ticker: str) -> int:
                 df = df.rename(columns={col: 'market_price'})
                 break
     
-    rows = []
+    # Keyed by date: one INSERT ... ON CONFLICT cannot touch the same row twice,
+    # so a repeated date keeps its last occurrence.
+    rows_by_date = {}
     for _, row in df.iterrows():
         try:
-            d = pd.to_datetime(row.get('date')).date()
-            rows.append((
-                etf_id,
-                d,
-                row.get('nav'),
-                row.get('market_price'),
-                _safe_bigint(row.get('shares_outstanding')),  # Validate BIGINT range
-                row.get('holdings_btc'),
-                _safe_bigint(row.get('volume'))  # Validate BIGINT range
-            ))
+            ts = pd.to_datetime(row.get('date'))
         except Exception:
             continue
-    
+        if pd.isna(ts):  # NaT.date() is NaT, which psycopg2 cannot send
+            continue
+        values = (
+            _safe_float(row.get('nav')),
+            _safe_float(row.get('market_price')),
+            _safe_bigint(row.get('shares_outstanding')),  # Validate BIGINT range
+            _safe_float(row.get('holdings_btc')),
+            _safe_bigint(row.get('volume'))  # Validate BIGINT range
+        )
+        if all(v is None for v in values):
+            continue
+        rows_by_date[ts.date()] = (etf_id, ts.date()) + values
+
+    rows = list(rows_by_date.values())
     if not rows:
         return 0
-    
+
     query = """
         INSERT INTO etf_daily_data (etf_id, date, nav, market_price, shares_outstanding, holdings_btc, volume)
         VALUES %s
@@ -866,7 +916,8 @@ def df_to_daily_data(df: pd.DataFrame, ticker: str) -> int:
     
     with get_connection() as conn:
         with conn.cursor() as cur:
-            execute_values(cur, query, rows)
+            # One page, so rowcount covers every row (it only counts the last page)
+            execute_values(cur, query, rows, page_size=len(rows))
             count = cur.rowcount
             logger.info(f"[DB] Imported {count} rows for {ticker}")
             return count
