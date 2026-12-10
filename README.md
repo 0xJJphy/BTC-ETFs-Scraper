@@ -35,6 +35,9 @@ docker-compose run --rm scraper bash
 | `ETF_REQUEST_DELAY` | `3.0` | Base delay between requests (seconds) |
 | `ETF_REQUEST_JITTER` | `2.0` | Random jitter added to delay |
 | `ETF_MAX_RETRIES` | `5` | Max retries for failed downloads |
+| `ETF_HEADLESS` | `false` | Force headless Chrome (leave `false`: Cloudflare blocks headless on WisdomTree) |
+| `ETF_CHROME_BIN` | auto | Path to the Chrome/Chromium binary |
+| `ETF_CHROME_PROFILE_DIR` | temp | Persistent Chrome profile directory (keeps cookies between runs) |
 
 ### CLI Arguments
 
@@ -290,6 +293,18 @@ docker run --shm-size=2g ...
 ```bash
 # Try standard Selenium (slower but different fingerprint)
 ETF_DRIVER_MODE=standard docker-compose run --rm scraper
+```
+
+### WisdomTree / Cloudflare
+WisdomTree blocks chromedriver-driven sessions on `/api/*` even when a normal
+Chrome on the same machine loads the page and the NAV history without problems.
+The scraper therefore opens a real Chrome process (no chromedriver) and drives
+it over a minimal DevTools connection, with real mouse/scroll events. Tor does
+not help here: Cloudflare blocks Tor exits for this site.
+
+```bash
+# Debug just this scraper
+docker-compose run --rm scraper python core/scrapers/scraper_wisdomtree.py
 ```
 
 ### Check logs

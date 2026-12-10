@@ -187,8 +187,13 @@ def process_site(driver, site):
     print("="*60)
     res = {}
     try:
-        driver.get(url); polite_sleep()
-        accept_cookies_by_site(driver, name); polite_sleep()
+        # WisdomTree opens its own real-Chrome instance (Cloudflare blocks
+        # chromedriver on its API), so don't waste time loading it here.
+        if name.lower() != "wisdomtree":
+            driver.get(url); polite_sleep()
+            accept_cookies_by_site(driver, name); polite_sleep()
+        else:
+            print("[WISDOMTREE] Using its own non-webdriver Chrome instance.")
         for etf in etfs:
             nm = name.lower()
             if nm == "ishares": ok, err = process_single_etf_ishares(driver, etf, url)

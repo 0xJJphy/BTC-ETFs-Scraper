@@ -15,6 +15,7 @@ requests>=2.31.0
 # Web scraping - Selenium + undetected-chromedriver
 selenium>=4.15.0
 undetected-chromedriver>=3.5.5
+websocket-client>=1.8.0
 
 # Excel/Spreadsheet handling
 openpyxl>=3.1.0
