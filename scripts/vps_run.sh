@@ -4,6 +4,9 @@
 # ============================================================
 
 set -e
+# Without pipefail the "| tee" at the end hides the exit code: the service showed
+# SUCCESS even when main.py exited 1
+set -o pipefail
 # set -x # Descomenta para debug profundo si falla
 
 # Detectar ruta de docker
