@@ -6,6 +6,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import StaleElementReferenceException
 import sys
 
 # Import undetected-chromedriver for anti-bot bypass
@@ -35,10 +36,11 @@ except ImportError:
     )
 
 # CMC Specific Config
-CMC_URL = "https://coinmarketcap.com/etf/bitcoin/"
-X_NEW_TABS  = "//div[contains(@class,'NewTabs_base') and contains(@class,'variant-roundedsquare')]"
-X_LI_FLOWS  = "//li[@data-index='tab-flow' or normalize-space()='Flows' or .//h5[normalize-space()='Flows']]"
-X_LI_BTC    = "//li[contains(@data-index,'btc') or normalize-space()='BTC' or .//h5[normalize-space()='BTC']]"
+CMC_URL = "https://coinmarketcap.com/charts/etf/bitcoin/"  # /etf/bitcoin/ now redirects here
+# Tabs are matched by data-index and role, not by class: CMC's class names are
+# generated (NewTabs_base became jj45FG_base) and change with each redesign.
+X_LI_FLOWS  = "//li[@role='tab'][@data-index='tab-flow' or normalize-space()='Flows']"
+X_LI_BTC    = "//li[@role='tab'][@data-index='tab-btc' or normalize-space()='BTC']"
 
 ROWS_PER_PAGE_HINT  = 100
 SCROLL_STEP         = 420
@@ -84,27 +86,27 @@ def _click_hard(driver, el):
     driver.execute_script("arguments[0].click();", el)
 
 
-def _wait_selected_in_container(container_el, text, timeout=6):
-    """Waits until a specific tab is marked as selected within a container."""
-    xp = f".//ul[@data-role='Tabs']//li[(normalize-space()='{text}' or contains(.,'{text}')) and (@aria-selected='true' or contains(@class,'selected'))]"
+def _select_tab(driver, wait, xpath, name, timeout=6):
+    """Clicks a tab and waits until it is selected; raises if it never is."""
+    li = wait.until(EC.presence_of_element_located((By.XPATH, xpath)))
+    _click_hard(driver, li)
     end = time.time() + timeout
     while time.time() < end:
-        if container_el.find_elements(By.XPATH, xp):
-            return True
+        if li.get_attribute("aria-selected") == "true":
+            return
         time.sleep(0.1)
-    return False
+    raise RuntimeError(f"CMC: the '{name}' tab could not be selected")
 
 
 def select_flows_btc(driver, wait):
-    """Navigates to the 'Flows' tab and selects 'BTC' currency on the CMC page."""
-    flow_li = wait.until(EC.presence_of_element_located((By.XPATH, X_LI_FLOWS)))
-    flow_container = flow_li.find_element(By.XPATH, f"ancestor::{X_NEW_TABS[2:]}[1]")
-    _click_hard(driver, flow_li)
-    _wait_selected_in_container(flow_container, "Flows", 6)
-    btc_li = wait.until(EC.presence_of_element_located((By.XPATH, X_LI_BTC)))
-    currency_container = btc_li.find_element(By.XPATH, f"ancestor::{X_NEW_TABS[2:]}[1]")
-    _click_hard(driver, btc_li)
-    _wait_selected_in_container(currency_container, "BTC", 6)
+    """
+    Navigates to the 'Flows' tab and selects 'BTC' currency on the CMC page.
+
+    Raises if either tab is not selected: the table defaults to USD, and scraping
+    it anyway would save dollar flows as BTC flows.
+    """
+    _select_tab(driver, wait, X_LI_FLOWS, "Flows")
+    _select_tab(driver, wait, X_LI_BTC, "BTC")
 
 
 def set_rows_per_page(driver, wait, value=100):
@@ -157,6 +159,64 @@ def _get_first_date(table):
         el = table.find_element(By.XPATH, ".//tbody/tr[1]/*[1]")
         return el.text.strip()
     except: return None
+
+
+def _current_first_date(driver):
+    """First-row date of the flows table as it is now, or None (also while it re-renders)."""
+    try:
+        return _get_first_date(_get_table(driver))
+    except Exception:
+        return None
+
+
+def _find_next_button(driver):
+    """Returns the enabled, visible 'Next page' link, or None at the last page."""
+    for xp in [
+        # Primary: anchor with aria-label="Next page" (actual CMC markup)
+        "//a[@aria-label='Next page']",
+        "//a[contains(@class,'chevron') and contains(@href,'page=')]",
+        # Fallback: any element with Next page aria-label
+        "//*[@aria-label='Next page']",
+    ]:
+        for el in driver.find_elements(By.XPATH, xp):
+            try:
+                if el.get_attribute("aria-disabled") != "true" and el.is_displayed():
+                    return el
+            except StaleElementReferenceException:
+                continue
+    return None
+
+
+def _click_next_page(driver, prev_first, attempts=3):
+    """
+    Clicks 'Next page'. CMC re-renders the table and the pager while it changes
+    page, so the link can go stale in the middle of a click that did go through.
+    The link is found again on every attempt, and before each retry the page is
+    checked, so a page is never skipped by clicking twice.
+    """
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(1.0)
+            cur_first = _current_first_date(driver)
+            if cur_first and cur_first != prev_first:
+                return True  # the previous click went through
+        btn = _find_next_button(driver)
+        if btn is None:
+            return False
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+            time.sleep(0.25)
+            try:
+                # Realistic click first, JS click if that fails
+                ActionChains(driver).move_to_element(btn).pause(0.1).click().perform()
+            except StaleElementReferenceException:
+                raise
+            except Exception:
+                driver.execute_script("arguments[0].click();", btn)
+            return True
+        except StaleElementReferenceException:
+            print(f"[CMC DEBUG] Next link went stale (attempt {attempt + 1}/{attempts})")
+    return False
 
 
 def _wait_table_page_loaded(driver, wait, prev_first, timeout=10):
@@ -305,85 +365,27 @@ def paginate_and_scrape_all(driver, wait, rows_per_page_hint=100, last_known_dat
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         time.sleep(0.3)
 
-        next_btn = None
-        next_selectors = [
-            # Primary: anchor with aria-label="Next page" (actual CMC markup)
-            "//a[@aria-label='Next page']",
-            "//a[contains(@class,'chevron') and contains(@href,'page=')]",
-            # Fallback: any element with Next page aria-label
-            "//*[@aria-label='Next page']",
-        ]
-        
-        for xp in next_selectors:
-            els = driver.find_elements(By.XPATH, xp)
-            if els:
-                for el in els:
-                    # Check if button is enabled (aria-disabled != 'true')
-                    aria_disabled = el.get_attribute("aria-disabled")
-                    if aria_disabled == "true":
-                        print(f"[CMC DEBUG] Found disabled button: {xp}")
-                        continue
-                    if el.is_displayed():
-                        next_btn = el
-                        print(f"[CMC DEBUG] Found enabled Next button with selector: {xp}")
-                        break
-            if next_btn:
-                break
-
-        if not next_btn:
+        if _find_next_button(driver) is None:
             print("[CMC] No more pages available (Next button not found or disabled).")
             break
 
-        # Get current page indicator for reference
-        prev_indicator = None
-        try:
-            indicator_els = driver.find_elements(By.XPATH, "//*[contains(text(),'Showing') and contains(text(),'out of')]")
-            if indicator_els:
-                prev_indicator = indicator_els[0].text.strip()
-        except:
-            pass
-        
-        prev_first = _get_first_date(table)
-        
-        # Click using ActionChains for more realistic click behavior
+        prev_first = _current_first_date(driver)
         print(f"[CMC DEBUG] Clicking Next for page {page + 1}...")
-        try:
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", next_btn)
-            time.sleep(0.25)
-            ActionChains(driver).move_to_element(next_btn).pause(0.1).click().perform()
-        except Exception as click_err:
-            print(f"[CMC DEBUG] ActionChains failed, using JS click...")
-            driver.execute_script("arguments[0].click();", next_btn)
-        
-        # Wait for page to update
-        time.sleep(1.5)
-        
+        if not _click_next_page(driver, prev_first):
+            raise RuntimeError(f"CMC: could not move to page {page + 1}")
+
+        # The page changed once the first row's date changes. The "Showing x - y"
+        # counter is not used: it updates before the rows do, so the old page
+        # would be read again.
         page_changed = False
         end_time = time.time() + 15
-        
-        while time.time() < end_time and not page_changed:
-            try:
-                # Check if page indicator changed
-                indicator_els = driver.find_elements(By.XPATH, "//*[contains(text(),'Showing') and contains(text(),'out of')]")
-                if indicator_els and prev_indicator:
-                    cur_indicator = indicator_els[0].text.strip()
-                    if cur_indicator != prev_indicator:
-                        page_changed = True
-                        break
-                
-                # Check if first date changed
-                table = _get_table(driver)
-                cur_first = _get_first_date(table)
-                if cur_first and prev_first and cur_first != prev_first:
-                    page_changed = True
-                    break
-                    
-            except:
-                time.sleep(0.3)
-                continue
-            
+        while time.time() < end_time:
+            cur_first = _current_first_date(driver)
+            if cur_first and cur_first != prev_first:
+                page_changed = True
+                break
             time.sleep(0.25)
-        
+
         if not page_changed:
             print("[CMC] Table did not refresh. End of data.")
             break

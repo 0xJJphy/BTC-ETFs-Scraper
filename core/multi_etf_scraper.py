@@ -128,7 +128,7 @@ SITES_CONFIG = [
     },
     {
         "name": "Bitwise",
-        "url": "https://bitbetf.com/",
+        "url": "https://www.bitwiseetfs.com/single-asset/bitb",  # bitbetf.com redirects here
         "etfs": [{"name": "Bitwise Bitcoin ETF (BITB)", "output_filename": "bitb_dailynav.xlsx"}]
     },
     {

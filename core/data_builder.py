@@ -671,15 +671,19 @@ def run():
     # Try to load flows from database first (has complete history)
     flows_df = load_flows_from_db()
 
-    # Fallback to CSV if DB not available
+    # Fallback to CSV if DB not available.
+    # Failures return (False, msg) so main.run_step reports the step as failed;
+    # a bare return is None, which run_step counts as success.
     if flows_df.empty:
         if not os.path.exists(OUTPUT_CSV):
-            print(f"[ERROR] No flow data available (DB empty and CSV not found: {OUTPUT_CSV})")
-            return
+            msg = f"No flow data available (DB empty and CSV not found: {OUTPUT_CSV})"
+            print(f"[ERROR] {msg}")
+            return False, msg
         flows_df = pd.read_csv(OUTPUT_CSV)
         if flows_df.empty:
-            print("[ERROR] No flow data available")
-            return
+            msg = "No flow data available (flows CSV is empty)"
+            print(f"[ERROR] {msg}")
+            return False, msg
         print(f"[BUILD] Loaded {len(flows_df)} flows from CSV (fallback)")
 
     # Robust date column detection
@@ -689,6 +693,10 @@ def run():
 
     flows_df["date"] = pd.to_datetime(flows_df["date"], errors="coerce").dt.normalize()
     flows_df = flows_df.dropna(subset=["date"]).sort_values("date")
+    if flows_df.empty:
+        msg = "No flow data available (no row has a valid date)"
+        print(f"[ERROR] {msg}")
+        return False, msg
 
     # Load existing data from DB (to preserve NAV, shares, etc.)
     existing_df = load_existing_data_from_db()
@@ -773,6 +781,7 @@ def run():
 
     # Save to database
     print("\n[STEP 12] Saving enriched data to database...")
+    db_error = None
     try:
         from core.db_adapter import is_db_enabled, init_database
         from core.db import save_completed_etf_data, bulk_upsert_btc_prices
@@ -804,12 +813,16 @@ def run():
     except ImportError as e:
         print(f"[DB] Database modules not available: {e}")
     except Exception as e:
-        print(f"[DB] Error saving to database: {e}")
+        db_error = f"Enriched data could not be saved to database: {e}"
+        print(f"[DB] [ERROR] {db_error}")
 
     print(f"\n" + "-"*50)
-    print(f"PIPELINE SUCCESS: Aggregated data ready.")
+    print(f"PIPELINE {'FAILED' if db_error else 'SUCCESS'}: Aggregated data ready.")
     print(f"Files generated:\n - {COMPLETE_FILE}\n - {STRUCT_JSON}")
     print("-"*50)
+    if db_error:
+        return False, db_error
+    return True
 
 if __name__ == "__main__":
     run()
