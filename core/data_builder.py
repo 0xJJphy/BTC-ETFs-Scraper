@@ -590,16 +590,53 @@ def load_btc_prices_from_db() -> pd.Series:
     return pd.Series(dtype=float)
 
 
+def _first_day_without_btc_price(existing_df: pd.DataFrame, start: date, end: date):
+    """First calendar day in [start, end] with no BTC price in the database, or None."""
+    prices = pd.to_numeric(existing_df["CLOSE-BTC-CB"], errors="coerce")
+    have = set(pd.to_datetime(existing_df.loc[prices > 0, "date"], errors="coerce").dt.date)
+    for d in pd.date_range(start, end, freq="D").date:
+        if d not in have:
+            return d
+    return None
+
+
+def _overlay_existing(target: pd.DataFrame, existing_indexed: pd.DataFrame, preserve_cols: list) -> pd.DataFrame:
+    """Puts the database's NAV/shares over target, and its BTC price where target has none."""
+    out = target.copy()
+    if "CLOSE-BTC-CB" not in out.columns:
+        out["CLOSE-BTC-CB"] = np.nan
+    has_btc = "CLOSE-BTC-CB" in existing_indexed.columns
+    for idx, row in out.iterrows():
+        d = row["date"]
+        if d not in existing_indexed.index:
+            continue
+        for col in preserve_cols:
+            existing_val = existing_indexed.at[d, col]
+            if pd.notna(existing_val) and existing_val > 0:
+                out.at[idx, col] = existing_val
+        if has_btc:
+            existing_btc = existing_indexed.at[d, "CLOSE-BTC-CB"]
+            new_btc = out.at[idx, "CLOSE-BTC-CB"]
+            if pd.notna(existing_btc) and (pd.isna(new_btc) or new_btc == 0):
+                out.at[idx, "CLOSE-BTC-CB"] = existing_btc
+    return out
+
+
 def merge_existing_with_new(existing_df: pd.DataFrame, new_df: pd.DataFrame, recalc_from: date) -> pd.DataFrame:
     """
     Merge existing data with new calculations.
 
-    For dates before recalc_from:
-        - Prefer existing NAV/shares (preserve calculated values)
-        - Take flows, holdings, BTC prices from new_df
+    For every date:
+        - Take flows, holdings, BTC and ETF prices from new_df
+        - Keep the NAV/shares the database already has; only the missing ones
+          are estimated afterwards
+        - Use the database's BTC price where new_df has none
         - Include dates that only exist in new_df
 
-    For dates >= recalc_from: use new calculations entirely
+    The recent days (>= recalc_from) used to be recalculated entirely. On a
+    full run the scrapers have just saved the official NAV, so that replaced
+    it with estimates several percent off, and the save wrote them over the
+    official values.
     """
     if existing_df.empty:
         return new_df
@@ -611,55 +648,28 @@ def merge_existing_with_new(existing_df: pd.DataFrame, new_df: pd.DataFrame, rec
 
     existing_df["date"] = pd.to_datetime(existing_df["date"], errors="coerce").dt.normalize()
     new_df["date"] = pd.to_datetime(new_df["date"], errors="coerce").dt.normalize()
+    existing_df = existing_df.dropna(subset=["date"]).drop_duplicates(subset=["date"], keep="last")
     recalc_ts = pd.Timestamp(recalc_from)
 
-    # Split new_df into old period and recalc period
-    new_old_period = new_df[new_df["date"] < recalc_ts].copy()
-    new_recalc_period = new_df[new_df["date"] >= recalc_ts].copy()
+    existing_indexed = existing_df.set_index("date")
+    preserve_cols = [c for etf in ETF_LIST for c in (f"{etf}-NAVSHARE", f"{etf}-SHARES")
+                     if c in existing_indexed.columns]
 
-    # Get existing data for old period
-    existing_old_period = existing_df[existing_df["date"] < recalc_ts].copy()
+    new_old_period = new_df[new_df["date"] < recalc_ts]
+    new_recent_period = new_df[new_df["date"] >= recalc_ts]
 
-    # Columns to preserve from existing data (calculated values)
-    preserve_cols = []
-    for etf in ETF_LIST:
-        preserve_cols.extend([f"{etf}-NAVSHARE", f"{etf}-SHARES"])
-
-    # Merge old periods: start with new_df data (has flows, holdings, BTC prices)
-    # Then overlay existing NAV/shares values
     if not new_old_period.empty:
-        merged_old = new_old_period.copy()
-
-        if not existing_old_period.empty:
-            existing_indexed = existing_old_period.set_index("date")
-
-            for idx, row in merged_old.iterrows():
-                d = row["date"]
-                if d in existing_indexed.index:
-                    for col in preserve_cols:
-                        if col in existing_indexed.columns:
-                            existing_val = existing_indexed.at[d, col]
-                            # Prefer existing NAV/shares if they are valid
-                            if pd.notna(existing_val) and existing_val > 0:
-                                merged_old.at[idx, col] = existing_val
-
-                    # Also preserve CLOSE-BTC-CB from existing if new is missing
-                    if 'CLOSE-BTC-CB' in existing_indexed.columns:
-                        existing_btc = existing_indexed.at[d, 'CLOSE-BTC-CB']
-                        new_btc = merged_old.at[idx, 'CLOSE-BTC-CB'] if 'CLOSE-BTC-CB' in merged_old.columns else None
-                        if pd.notna(existing_btc) and (pd.isna(new_btc) or new_btc == 0):
-                            if 'CLOSE-BTC-CB' not in merged_old.columns:
-                                merged_old['CLOSE-BTC-CB'] = np.nan
-                            merged_old.at[idx, 'CLOSE-BTC-CB'] = existing_btc
+        merged_old = _overlay_existing(new_old_period, existing_indexed, preserve_cols)
     else:
-        merged_old = existing_old_period.copy()
+        merged_old = existing_df[existing_df["date"] < recalc_ts].copy()
+    merged_recent = _overlay_existing(new_recent_period, existing_indexed, preserve_cols)
 
-    # Combine merged old period with recalculated new period
-    result = pd.concat([merged_old, new_recalc_period], ignore_index=True)
+    result = pd.concat([merged_old, merged_recent], ignore_index=True)
     result = result.drop_duplicates(subset=["date"], keep="last")
     result = result.sort_values("date").reset_index(drop=True)
 
-    print(f"[BUILD] Merged: {len(merged_old)} preserved/merged days + {len(new_recalc_period)} recalculated days")
+    print(f"[BUILD] Merged: {len(merged_old)} older days + {len(merged_recent)} recent days "
+          f"(NAV/shares already in the database are kept, missing ones get estimated)")
     return result
 
 
@@ -713,29 +723,23 @@ def run():
     print("\n[STEP 2] Calculating holdings...")
     df = calculate_holdings_cumsum_with_seeds(df)
     print("\n[STEP 3] Fetching BTC price history check...")
-    # Smart check: Do we have full history in DB?
+    # Fetch from the first day the database has no BTC price for. The last date
+    # in existing_df is no guide: on a full run the scrapers have just saved rows
+    # up to yesterday, so a database whose BTC prices stopped months ago looked
+    # current and only the last two weeks were fetched.
     fetch_start = None
     if not existing_df.empty and "CLOSE-BTC-CB" in existing_df.columns:
-        # Check coverage
-        min_db = pd.to_datetime(existing_df["date"]).min().date()
-        min_req = pd.to_datetime(flows_df["date"]).min().date()
-        # If DB starts roughly when flows start (within 7 days margin), we assume we have history
-        if min_db <= (min_req + timedelta(days=7)):
-            # We have the historical start. Now check the end to prevent gaps.
-            # We want to refresh at least the last 14 days (recalc window),
-            # BUT if the DB stopped updating 2 months ago, we must fetch from there.
-            max_db = pd.to_datetime(existing_df["date"]).max().date()
-            
-            # Default incremental window: last ~14 days
-            incremental_start = recalc_from - timedelta(days=7)
-            
-            # If DB stopped before the incremental window, start from the DB end.
-            # (Use min to pick the older date -> wider range)
-            fetch_start = min(incremental_start, max_db)
-            
-            print(f"[BUILD] DB has history (starts {min_db}, ends {max_db}). Incremental fetch from {fetch_start}")
+        min_req = flows_df["date"].min().date()
+        incremental_start = recalc_from - timedelta(days=7)
+        first_missing = _first_day_without_btc_price(existing_df, min_req, today - timedelta(days=1))
+        if first_missing is None:
+            fetch_start = incremental_start
+            print(f"[BUILD] DB has every BTC price since {min_req}. Incremental fetch from {fetch_start}")
+        elif first_missing <= min_req:
+            print(f"[BUILD] DB has no BTC price for {first_missing}. Fetching FULL BTC history.")
         else:
-            print(f"[BUILD] DB missing history (starts {min_db} vs req {min_req}). Fetching FULL BTC history.")
+            fetch_start = min(incremental_start, first_missing)
+            print(f"[BUILD] DB has no BTC price from {first_missing}. Fetching from {fetch_start}")
     else:
         print("[BUILD] No existing DB data. Fetching FULL BTC history.")
 
