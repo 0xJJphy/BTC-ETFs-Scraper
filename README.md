@@ -38,6 +38,7 @@ docker-compose run --rm scraper bash
 | `ETF_HEADLESS` | `false` | Force headless Chrome (leave `false`: Cloudflare blocks headless on WisdomTree) |
 | `ETF_CHROME_BIN` | auto | Path to the Chrome/Chromium binary |
 | `ETF_CHROME_PROFILE_DIR` | temp | Persistent Chrome profile directory (keeps cookies between runs) |
+| `ETF_PROXY_SERVER` | - | Optional Chrome proxy (`http://host:port` or `socks5://host:port`, no auth). Tor exits are blocked by WisdomTree |
 
 ### CLI Arguments
 

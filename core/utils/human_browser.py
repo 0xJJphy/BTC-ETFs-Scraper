@@ -123,6 +123,9 @@ class HumanBrowser:
         if self.headless:
             # Only used when there is no display at all (Docker uses Xvfb).
             args.insert(1, "--headless=new")
+        proxy = os.environ.get("ETF_PROXY_SERVER", "").strip()
+        if proxy:
+            args.insert(1, f"--proxy-server={proxy}")
         if os.name != "nt":
             args[1:1] = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
         return args
