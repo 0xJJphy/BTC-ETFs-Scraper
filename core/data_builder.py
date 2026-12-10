@@ -9,6 +9,8 @@ import pandas as pd
 import yfinance as yf
 import holidays
 
+from core.flow_corrections import apply_flow_corrections
+
 # ======================== PATHS / FILES =========================
 BASE_DIR        = "./etfs_data"
 CSV_DIR         = os.path.join(BASE_DIR, "csv")
@@ -235,6 +237,78 @@ def add_btc_close_coinbase(df: pd.DataFrame, limit_from: date = None) -> pd.Data
     out.loc[common, "CLOSE-BTC-CB"] = hist.loc[out.loc[common, "date"], "close"].values
     return out
 
+# ======================== BTC PRICE AT EACH MARKET'S CLOSE =====
+# Fund NAVs are valued with the BTC price at their market's 16:00 close; the
+# benchmark rates average the hour before it. Yahoo's daily BTC-USD close is at
+# 24:00 UTC: 16 hours after the Hong Kong valuation and 3-4 hours after the US one,
+# so NAVs estimated from it drifted about 2% a day in Hong Kong and 0.7% in the US.
+# The mean of the 15:00-16:00 hourly bar is within about 0.1% of what the official
+# NAVs imply.
+MARKET_CLOSE = {"US": ("America/New_York", 16), "HK": ("Asia/Hong_Kong", 16)}
+SESSION_DONE_MARGIN = pd.Timedelta(minutes=30)  # closing auction and data delays
+
+def session_closed(d, market: str, now: pd.Timestamp = None) -> bool:
+    """True once the market's session of day d has closed."""
+    tz, close_hour = MARKET_CLOSE[market]
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    d = pd.Timestamp(d)
+    close = pd.Timestamp(d.year, d.month, d.day, close_hour, tz=tz) + SESSION_DONE_MARGIN
+    return now >= close
+
+def fetch_btc_hourly() -> pd.DataFrame:
+    """BTC-USD hourly bars (UTC) for the last 730 days, the most Yahoo serves; empty on failure."""
+    try:
+        h = yf.Ticker(TICKER_MAP["BTC-PRICE"]).history(period="730d", interval="1h", auto_adjust=False)
+    except Exception as e:
+        print(f"[BTC-CLOSE] Hourly BTC download failed: {e}")
+        return pd.DataFrame()
+    if h is None or h.empty:
+        print("[BTC-CLOSE] Hourly BTC download returned nothing")
+        return pd.DataFrame()
+    h = h[["Open", "High", "Low", "Close"]].copy()
+    h.index = pd.to_datetime(h.index).tz_convert("UTC")
+    return h
+
+def _hourly_mean_before_close(hourly: pd.DataFrame, tz: str, close_hour: int,
+                              now: pd.Timestamp = None) -> pd.Series:
+    """Mean price of the hour before close_hour (local time), per local date."""
+    if hourly is None or hourly.empty:
+        return pd.Series(dtype=float)
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    local = hourly.tz_convert(tz)
+    bar = local[local.index.hour == close_hour - 1]
+    bar = bar[bar.index + pd.Timedelta(hours=1) <= now]  # skip the hour still in progress
+    price = bar[["Open", "High", "Low", "Close"]].mean(axis=1)
+    price.index = bar.index.tz_localize(None).normalize()
+    price = price[~price.index.duplicated(keep="last")]
+    return price[price > 0]
+
+def btc_price_at_market_close(df: pd.DataFrame, hourly: pd.DataFrame = None,
+                              now: pd.Timestamp = None) -> dict:
+    """
+    BTC price at each market's close, per date: {"US": DataFrame, "HK": DataFrame},
+    each indexed by date with columns price and at_close (True when the price is
+    the hourly one at the close).
+
+    Days without an hourly bar (older than 730 days, or the download failed) use
+    the daily close nearest the valuation: the same day's (24:00 UTC) for the US,
+    the previous day's (00:00 UTC) for Hong Kong.
+    """
+    daily = pd.Series(pd.to_numeric(df["CLOSE-BTC-CB"], errors="coerce").values,
+                      index=pd.to_datetime(df["date"], errors="coerce").dt.normalize())
+    daily = daily[daily.index.notna() & daily.notna() & (daily > 0)]
+    daily = daily[~daily.index.duplicated(keep="last")].sort_index()
+    fallback = {"US": daily, "HK": daily.shift(1, freq="D")}
+
+    refs = {}
+    for market, (tz, close_hour) in MARKET_CLOSE.items():
+        at_close = _hourly_mean_before_close(hourly, tz, close_hour, now)
+        price = at_close.combine_first(fallback[market]).sort_index()
+        refs[market] = pd.DataFrame({"price": price, "at_close": price.index.isin(at_close.index)})
+        print(f"[BTC-CLOSE] {market}: {len(at_close)} days priced at the {close_hour}:00 close "
+              f"({tz}), the rest from the daily close")
+    return refs
+
 def add_etf_yf_close_volume(df: pd.DataFrame, limit_from: date = None) -> pd.DataFrame:
     """Add ETF Close and Volume data from Yahoo Finance to the DataFrame."""
     out = df.copy()
@@ -254,6 +328,11 @@ def add_etf_yf_close_volume(df: pd.DataFrame, limit_from: date = None) -> pd.Dat
         if vol_col   not in out.columns: out[vol_col]   = np.nan
         print(f"[YF] {etf} ({tkr}) {dmin}..{dmax} -> [DONE]")
         hist = fetch_history_one(tkr, dmin, dmax)
+        if hist.empty: continue
+        # The bar of a session still open holds a mid-session price, not the close
+        # (the 06:00 UTC run is at 14:00 in Hong Kong)
+        market = market_of_etf(etf)
+        hist = hist[[session_closed(d, market) for d in hist.index]]
         if hist.empty: continue
         mask = out["date"].isin(hist.index)
         # Only fill if missing (to avoid overwriting direct source data)
@@ -329,16 +408,61 @@ def calculate_holdings_cumsum_with_seeds(df: pd.DataFrame) -> pd.DataFrame:
 
     return out
 
-def _estimate_nav_with_strategies_btc(prev_data, next_data, current_holdings_btc, current_close, current_btc_price):
-    """Estimate NAV using multiple weighted strategies."""
-    estimated_nav = None
+def _btc_move_estimate(prev_data, current_close, current_btc_price, current_btc_at_close):
+    """
+    Previous NAV carried with the BTC move between the two market closes, or None.
+
+    A spot fund's BTC per share is nearly constant (only the fee shrinks it), so its
+    NAV follows BTC: on official NAVs this lands within ~0.07% (median). It needs BTC
+    priced at both closes; with the daily close (24:00 UTC) it is ~1% off, worse
+    than the strategies below. Skipped when the ETF's own price moved very
+    differently from BTC (a unit split, or bad data).
+    """
+    if not (prev_data and current_btc_at_close and prev_data.get('btc_at_close')):
+        return None
+    prev_nav, prev_btc = prev_data.get('nav'), prev_data.get('btc')
+    if not (pd.notna(prev_nav) and prev_nav > 0 and pd.notna(prev_btc) and prev_btc > 0):
+        return None
+    btc_move = current_btc_price / prev_btc
+    prev_close = prev_data.get('close')
+    if (pd.notna(current_close) and current_close > 0 and pd.notna(prev_close) and prev_close > 0
+            and abs((current_close / prev_close) / btc_move - 1) > 0.2):
+        return None
+    return prev_nav * btc_move
+
+def _estimate_nav_with_strategies_btc(prev_data, next_data, current_holdings_btc, current_close,
+                                      current_btc_price, current_btc_at_close=False):
+    """
+    Estimate NAV using multiple weighted strategies. current_btc_at_close (and
+    prev_data['btc_at_close']) say the BTC price is the hourly one at the market
+    close, which enables strategy 0.
+    """
     if pd.isna(current_holdings_btc) or pd.isna(current_btc_price) or current_btc_price <= 0:
         return None, None
-    
+
+    # 0) BTC move between the two market closes (the most accurate, when available)
+    estimated_nav = _btc_move_estimate(prev_data, current_close, current_btc_price, current_btc_at_close)
+    if not estimated_nav:
+        estimated_nav = _estimate_nav_without_btc_at_close(prev_data, current_holdings_btc,
+                                                           current_close, current_btc_price)
+    if estimated_nav is None or estimated_nav <= 0:
+        return None, None
+
+    # Estimated Shares
+    estimated_shares = None
+    if estimated_nav > 0 and pd.notna(current_holdings_btc) and current_btc_price > 0:
+        estimated_shares = (current_holdings_btc * current_btc_price) / estimated_nav
+
+    return estimated_nav, estimated_shares
+
+def _estimate_nav_without_btc_at_close(prev_data, current_holdings_btc, current_close, current_btc_price):
+    """Strategies 1-4, used when there is no BTC price at both market closes."""
+    estimated_nav = None
+
     # 1) Use previous shares (assuming shares constant)
     if (prev_data and prev_data.get('shares', 0) > 0):
         estimated_nav = (current_holdings_btc * current_btc_price) / prev_data['shares']
-    
+
     # 2) Performance relative to BTC
     if (prev_data and current_close and current_close > 0 and
         prev_data.get('nav', 0) > 0 and prev_data.get('close', 0) > 0):
@@ -361,29 +485,40 @@ def _estimate_nav_with_strategies_btc(prev_data, next_data, current_holdings_btc
     # 4) Fallback to Close Price
     if (not estimated_nav or estimated_nav <= 0) and current_close:
         estimated_nav = current_close
-    
-    if estimated_nav is None or estimated_nav <= 0:
-        return None, None
-    
-    # Estimated Shares
-    estimated_shares = None
-    if estimated_nav > 0 and pd.notna(current_holdings_btc) and current_btc_price > 0:
-        estimated_shares = (current_holdings_btc * current_btc_price) / estimated_nav
-    
-    return estimated_nav, estimated_shares
 
-def estimate_nav_and_shares_trading_days(df: pd.DataFrame, etf: str, etf_start_date: date) -> pd.DataFrame:
-    """Estimate missing NAV and Shares for active trading days."""
+    return estimated_nav
+
+def estimate_nav_and_shares_trading_days(df: pd.DataFrame, etf: str, etf_start_date: date,
+                                         btc_at_close: dict = None, now: pd.Timestamp = None) -> pd.DataFrame:
+    """
+    Estimate missing NAV and Shares for active trading days.
+
+    btc_at_close: BTC price at each market's close (btc_price_at_market_close).
+    Without it the daily close (CLOSE-BTC-CB) is used.
+    """
     out = df.copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
-    
+
     close_col, nav_col, hold_col, shr_col = f"CLOSE-{etf}", f"{etf}-NAVSHARE", f"{etf}-HOLDINGS", f"{etf}-SHARES"
     market = market_of_etf(etf)
     if etf_start_date is None: return out
-    
+
+    btc_ref = btc_at_close.get(market) if btc_at_close else None
+
+    def btc_on(i):
+        """(BTC price for day i, True if it is the hourly price at the market close)."""
+        if btc_ref is None:
+            return out.at[i, "CLOSE-BTC-CB"], False
+        d = out.at[i, "date"]
+        if d not in btc_ref.index:
+            return np.nan, False
+        return btc_ref.at[d, "price"], bool(btc_ref.at[d, "at_close"])
+
     trading_mask = out["date"].apply(lambda d: is_trading_day_market(d, market))
     etf_active_mask = out["date"].dt.date >= etf_start_date
-    trading_days = out[trading_mask & etf_active_mask]
+    # A session still open has no NAV yet: estimating it would store a guess under that day
+    closed_mask = out["date"].apply(lambda d: session_closed(d, market, now))
+    trading_days = out[trading_mask & etf_active_mask & closed_mask]
     
     print(f"[NAV-EST] Estimating missing trading days for {etf} since {etf_start_date}")
     
@@ -398,15 +533,17 @@ def estimate_nav_and_shares_trading_days(df: pd.DataFrame, etf: str, etf_start_d
         
         def get_data(i):
             if i is None: return None
+            btc, at_close = btc_on(i)
             return {
                 'nav': out.at[i, nav_col], 'close': out.at[i, close_col],
                 'holdings': out.at[i, hold_col], 'shares': out.at[i, shr_col],
-                'btc': out.at[i, "CLOSE-BTC-CB"]
+                'btc': btc, 'btc_at_close': at_close
             }
-        
+
+        btc_now, btc_now_at_close = btc_on(idx)
         est_nav, est_shr = _estimate_nav_with_strategies_btc(
             get_data(prev_idx), get_data(next_idx),
-            out.at[idx, hold_col], out.at[idx, close_col], out.at[idx, "CLOSE-BTC-CB"]
+            out.at[idx, hold_col], out.at[idx, close_col], btc_now, btc_now_at_close
         )
         if est_nav:
             out.at[idx, nav_col] = est_nav
@@ -417,15 +554,23 @@ def estimate_nav_and_shares_trading_days(df: pd.DataFrame, etf: str, etf_start_d
     else: print(f"[NAV-EST] {etf}: No estimation needed -> [DONE]")
     return out
 
-def estimate_missing_shares(df: pd.DataFrame) -> pd.DataFrame:
-    """Fallback estimation of shares using the basic formula."""
+def estimate_missing_shares(df: pd.DataFrame, btc_at_close: dict = None) -> pd.DataFrame:
+    """
+    Fallback estimation of shares using the basic formula, with the BTC price at
+    the ETF's market close (btc_at_close) or, without it, the daily close.
+    """
     out = df.copy()
+    dates = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
     for etf in ETF_LIST:
         if (etf in HK_ETFS) and not ESTIMATE_SHARES_FOR_HK: continue
         nav_col, shr_col, hold_col = f"{etf}-NAVSHARE", f"{etf}-SHARES", f"{etf}-HOLDINGS"
-        mask = out[shr_col].isna() & out[nav_col].notna() & out[hold_col].notna() & out["CLOSE-BTC-CB"].notna()
+        if btc_at_close:
+            btc_all = pd.Series(btc_at_close[market_of_etf(etf)]["price"].reindex(dates).values, index=out.index)
+        else:
+            btc_all = out["CLOSE-BTC-CB"]
+        mask = out[shr_col].isna() & out[nav_col].notna() & out[hold_col].notna() & btc_all.notna()
         if not mask.any(): continue
-        nav, hold, btc = out.loc[mask, nav_col], out.loc[mask, hold_col], out.loc[mask, "CLOSE-BTC-CB"]
+        nav, hold, btc = out.loc[mask, nav_col], out.loc[mask, hold_col], btc_all[mask]
         out.loc[mask, shr_col] = (hold * btc) / nav
     return out
 
@@ -493,6 +638,12 @@ def create_structured_json(df: pd.DataFrame, output_path: str):
                 "holdings_unit": "BTC",
                 "nav_unit": "USD",
                 "shares_calculation": "SHARES = (Holdings_BTC * BTC_Price_USD) / NAV_USD",
+                "btc_price_for_estimates": ("Estimated NAV = previous NAV x BTC move between two market "
+                                            "closes, using the mean BTC-USD price of the hour before each "
+                                            "market's 16:00 close (New York / Hong Kong; hourly data covers "
+                                            "the last 730 days). Older days use the ETF price/holdings "
+                                            "strategies. bitcoin_price is the daily close at 24:00 UTC"),
+                "flow_corrections": "Known CoinMarketCap errors are replaced (core/flow_corrections.py)",
                 "initial_holdings_seeds_btc": INITIAL_HOLDINGS_BTC,
                 "weekend_holiday_propagation": "Values propagated from last trading day back to previous trading day per market (US/HK)"
             }
@@ -707,6 +858,8 @@ def run():
         msg = "No flow data available (no row has a valid date)"
         print(f"[ERROR] {msg}")
         return False, msg
+    # Holdings are the running sum of these flows, so one wrong day shifts every later day
+    flows_df = apply_flow_corrections(flows_df)
 
     # Load existing data from DB (to preserve NAV, shares, etc.)
     existing_df = load_existing_data_from_db()
@@ -762,16 +915,19 @@ def run():
         print("\n[STEP 5] Merging with existing database data...")
         df = merge_existing_with_new(existing_df, df, recalc_from)
 
+    print("\n[STEP 5b] BTC price at each market's close...")
+    btc_at_close = btc_price_at_market_close(df, fetch_btc_hourly())
+
     print("\n[STEP 6] Estimating NAV/SHARES for trading days...")
     ranges = get_etf_active_range(df)
     for etf in ETF_LIST:
         start = ranges.get(etf)
         if start:
             # We only really need to estimate for recalc window
-            df = estimate_nav_and_shares_trading_days(df, etf, start)
+            df = estimate_nav_and_shares_trading_days(df, etf, start, btc_at_close)
 
     print("\n[STEP 7] Calculating remaining SHARES...")
-    df = estimate_missing_shares(df)
+    df = estimate_missing_shares(df, btc_at_close)
     print("\n[STEP 8] Propagating data to weekends/holidays...")
     df = propagate_weekend_holidays_data(df)
 

@@ -220,6 +220,10 @@ def save_cmc_flows(df: pd.DataFrame) -> int:
         return 0
 
     try:
+        # Known CoinMarketCap errors are not stored (a full re-scrape would bring them back)
+        from core.flow_corrections import apply_flow_corrections
+        df = apply_flow_corrections(df)
+
         # Convertir de formato ancho a largo
         # El df tiene columnas: date, GBTC, IBIT, BTCO, etc.
         records = []
